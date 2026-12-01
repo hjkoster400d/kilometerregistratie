@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from urllib.parse import quote
+
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.templating import Jinja2Templates
 
@@ -27,6 +29,7 @@ from .storage import (
     SOURCE_MANUAL,
     Storage,
     Trip,
+    km_from_odometer,
 )
 from .tracker import TripTracker
 
@@ -179,8 +182,39 @@ def _apply_update(storage: Storage, trip_id: int, payload: dict) -> None:
     for key in ("km", "note", "start_zone", "end_zone", "start_city", "end_city", "license_plate"):
         if key in payload:
             fields[key] = payload[key]
+    for key in ("start_odo", "end_odo"):
+        if key in payload:
+            fields[key] = _parse_odo(payload[key])
+    if {"km", "start_odo", "end_odo"} & fields.keys():
+        # Odometer readings are leading: with both known, km is always end - start.
+        trip = storage.get_trip(trip_id)
+        fields["km"] = _resolve_km(
+            fields.get("start_odo", trip.start_odo),
+            fields.get("end_odo", trip.end_odo),
+            fields.get("km", trip.km),
+        )
     fields["updated_at"] = datetime.utcnow().isoformat()
     storage.update_trip(trip_id, **fields)
+
+
+def _parse_odo(value, label: str = "kilometerstand") -> Optional[float]:
+    """A non-negative number from a form or JSON value; empty means unknown (None)."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail=f"Ongeldige {label}: {value!r}")
+    if number < 0:
+        raise HTTPException(status_code=400, detail=f"Ongeldige {label}: negatief.")
+    return number
+
+
+def _resolve_km(start_odo, end_odo, km) -> Optional[float]:
+    try:
+        return km_from_odometer(start_odo, end_odo, km)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 def _manual_trip_from_payload(payload: dict, config: Config) -> Trip:
@@ -188,10 +222,15 @@ def _manual_trip_from_payload(payload: dict, config: Config) -> Trip:
     classification = payload.get("classification", PRIVATE)
     if classification not in (BUSINESS, PRIVATE):
         raise HTTPException(status_code=400, detail="Invalid classification")
+    start_odo = _parse_odo(payload.get("start_odo"))
+    end_odo = _parse_odo(payload.get("end_odo"))
+    km = float(payload["km"]) if payload.get("km") is not None else None
     return Trip(
         start_time=payload.get("date", now[:10]) + "T00:00:00",
         end_time=payload.get("date", now[:10]) + "T23:59:59",
-        km=float(payload["km"]) if "km" in payload else None,
+        start_odo=start_odo,
+        end_odo=end_odo,
+        km=_resolve_km(start_odo, end_odo, km),
         start_city=payload.get("start_city", ""),
         end_city=payload.get("end_city", ""),
         license_plate=payload.get("license_plate", config.license_plate),
@@ -257,6 +296,8 @@ _EXPORT_COLUMNS: list[tuple[str, str]] = [
     ("Kenteken", "license_plate"),
     ("Van", "start_city"),
     ("Naar", "end_city"),
+    ("Beginstand", "start_odo"),
+    ("Eindstand", "end_odo"),
     ("Km", "km"),
     ("Type", "type_nl"),
     ("Bron", "source"),
@@ -274,6 +315,8 @@ def _export_rows(trips: list[Trip]) -> list[list]:
             "license_plate": t.license_plate or "",
             "start_city": t.start_city or t.start_zone or "",
             "end_city": t.end_city or t.end_zone or "",
+            "start_odo": _odo_value(t.start_odo),
+            "end_odo": _odo_value(t.end_odo),
             "km": round(t.km, 1) if t.km is not None else "",
             "type_nl": "Zakelijk" if t.classification == BUSINESS else "Privé",
             "source": t.source,
@@ -282,6 +325,14 @@ def _export_rows(trips: list[Trip]) -> list[list]:
         }
         rows.append([values[attr] for _, attr in _EXPORT_COLUMNS])
     return rows
+
+
+def _odo_value(odo: Optional[float]):
+    """Odometer for export: whole km as int, '' when unknown."""
+    if odo is None:
+        return ""
+    odo = round(odo, 1)
+    return int(odo) if odo.is_integer() else odo
 
 
 def _export_filename(year: int, ext: str) -> str:
@@ -345,7 +396,7 @@ def export_xlsx(year: Optional[int] = None):
             cell.font = Font(bold=True)
 
     # Reasonable column widths.
-    widths = [12, 12, 18, 18, 8, 10, 8, 18, 30]
+    widths = [12, 12, 18, 18, 11, 11, 8, 10, 8, 18, 30]
     for i, w in enumerate(widths, start=1):
         ws.column_dimensions[ws.cell(row=1, column=i).column_letter].width = w
 
@@ -362,8 +413,56 @@ def export_xlsx(year: Optional[int] = None):
 
 
 # ------------------------------------------------------------------- Web UI
+def format_odo(odo: Optional[float]) -> str:
+    """Odometer in nl-NL notation (45312 -> '45.312'); '-' when unknown."""
+    if odo is None:
+        return "-"
+    return f"{round(odo):,}".replace(",", ".")
+
+
+templates.env.filters["odo"] = format_odo
+
+# Readings may differ by rounding; a smaller difference is not reported as a gap.
+_GAP_TOLERANCE_KM = 1.0
+
+
+def odometer_gaps(trips: list[Trip]) -> dict[int, float]:
+    """Trips whose start reading does not match the previous trip's end reading.
+
+    Compares each trip with the chronologically previous trip of the same license
+    plate. Returns ``{trip_id: previous end_odo}``; trips with an unknown reading
+    on either side are not reported.
+    """
+    gaps: dict[int, float] = {}
+    last_end: dict[str, Optional[float]] = {}
+    for t in sorted(trips, key=lambda x: (x.start_time or "", x.id or 0)):
+        plate = t.license_plate or ""
+        prev_end = last_end.get(plate)
+        if (
+            prev_end is not None
+            and t.start_odo is not None
+            and abs(t.start_odo - prev_end) >= _GAP_TOLERANCE_KM
+        ):
+            gaps[t.id] = prev_end
+        last_end[plate] = t.end_odo
+    return gaps
+
+
+def _redirect_home(request: Request, year: int, error: Optional[str] = None):
+    base = request.scope.get("root_path", "")
+    url = f"{base}/?year={year}"
+    if error:
+        url += f"&error={quote(error)}"
+    return RedirectResponse(url=url, status_code=303)
+
+
 @app.get("/", response_class=HTMLResponse)
-def index(request: Request, year: Optional[int] = None, plate: Optional[str] = None):
+def index(
+    request: Request,
+    year: Optional[int] = None,
+    plate: Optional[str] = None,
+    error: Optional[str] = None,
+):
     storage: Storage = app.state.storage
     config: Config = app.state.config
     year = year or datetime.now().year
@@ -374,8 +473,9 @@ def index(request: Request, year: Optional[int] = None, plate: Optional[str] = N
     selected_plate = plate if plate in plates else None
     trips = storage.list_trips(year=year, plate=selected_plate)
     summary = _summary(storage, config, year)
+    all_trips = storage.list_trips()
     years = sorted(
-        {int(t.start_time[:4]) for t in storage.list_trips() if t.start_time},
+        {int(t.start_time[:4]) for t in all_trips if t.start_time},
         reverse=True,
     ) or [year]
     return templates.TemplateResponse(
@@ -383,6 +483,8 @@ def index(request: Request, year: Optional[int] = None, plate: Optional[str] = N
         {
             "request": request,
             "trips": trips,
+            "gaps": odometer_gaps(all_trips),
+            "error": error,
             "summary": summary,
             "year": year,
             "years": years,
@@ -417,22 +519,32 @@ def ui_edit(
     trip_id: int,
     year: int = Form(...),
     date: Optional[str] = Form(None),
-    km: Optional[float] = Form(None),
+    km: Optional[str] = Form(None),
+    start_odo: Optional[str] = Form(None),
+    end_odo: Optional[str] = Form(None),
     start_city: Optional[str] = Form(None),
     end_city: Optional[str] = Form(None),
     license_plate: Optional[str] = Form(None),
     classification: Optional[str] = Form(None),
     note: Optional[str] = Form(None),
 ):
-    """Save an inline full-row edit. Only fields that were sent are updated."""
+    """Save an inline full-row edit. Only fields that were sent are updated.
+
+    The odometer fields are always part of the edit form, so an empty value clears
+    the reading.
+    """
     storage: Storage = app.state.storage
     trip = storage.get_trip(trip_id)
     if trip is None:
         raise HTTPException(status_code=404, detail="Trip not found")
 
     payload: dict = {}
-    if km is not None:
+    if km is not None and km.strip():
         payload["km"] = km
+    if start_odo is not None:
+        payload["start_odo"] = start_odo
+    if end_odo is not None:
+        payload["end_odo"] = end_odo
     if start_city is not None:
         payload["start_city"] = start_city
     if end_city is not None:
@@ -445,7 +557,12 @@ def ui_edit(
     if classification is not None:
         payload["classification"] = classification
     if payload:
-        _apply_update(storage, trip_id, payload)
+        try:
+            if "km" in payload:
+                payload["km"] = _parse_odo(payload["km"], "km")
+            _apply_update(storage, trip_id, payload)
+        except HTTPException as exc:
+            return _redirect_home(request, year, error=str(exc.detail))
 
     # Date edits shift start/end_time while preserving the time-of-day parts.
     if date:
@@ -479,7 +596,9 @@ def ui_add_manual(
     request: Request,
     year: int = Form(...),
     date: str = Form(...),
-    km: float = Form(...),
+    km: Optional[str] = Form(None),
+    start_odo: Optional[str] = Form(None),
+    end_odo: Optional[str] = Form(None),
     start_city: str = Form(""),
     end_city: str = Form(""),
     classification: str = Form(PRIVATE),
@@ -488,18 +607,27 @@ def ui_add_manual(
 ):
     storage: Storage = app.state.storage
     config: Config = app.state.config
-    trip = _manual_trip_from_payload(
-        {
-            "date": date,
-            "km": km,
-            "start_city": start_city,
-            "end_city": end_city,
-            "classification": classification,
-            "license_plate": license_plate or config.license_plate,
-            "note": note or None,
-        },
-        config,
-    )
+    try:
+        trip = _manual_trip_from_payload(
+            {
+                "date": date,
+                "km": _parse_odo(km, "km"),
+                "start_odo": start_odo,
+                "end_odo": end_odo,
+                "start_city": start_city,
+                "end_city": end_city,
+                "classification": classification,
+                "license_plate": license_plate or config.license_plate,
+                "note": note or None,
+            },
+            config,
+        )
+    except HTTPException as exc:
+        return _redirect_home(request, year, error=str(exc.detail))
+    if trip.km is None:
+        return _redirect_home(
+            request, year, error="Vul de km in, of zowel de begin- als de eindstand."
+        )
     storage.create_trip(trip)
     base = request.scope.get("root_path", "")
     return RedirectResponse(url=f"{base}/?year={year}", status_code=303)

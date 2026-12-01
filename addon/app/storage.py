@@ -66,13 +66,35 @@ _POST_MIGRATE_SCHEMA = """
 CREATE INDEX IF NOT EXISTS idx_trips_plate ON trips(license_plate);
 """
 
-# Columns added after the original 1.0 release. Applied idempotently.
+# Columns that may be missing from an older trips table. Applied idempotently with
+# ALTER TABLE ADD COLUMN, so existing rows are kept (new columns start as NULL/default).
 _ADDED_COLUMNS = {
     "start_city": "TEXT",
     "end_city": "TEXT",
     "license_plate": "TEXT",
     "source": "TEXT NOT NULL DEFAULT 'auto'",
+    # Odometer at departure/arrival (km). Part of the 1.0 schema, listed here so any
+    # table created without them still upgrades; NULL means "unknown".
+    "start_odo": "REAL",
+    "end_odo": "REAL",
 }
+
+
+def km_from_odometer(
+    start_odo: Optional[float], end_odo: Optional[float], km: Optional[float]
+) -> Optional[float]:
+    """Effective trip km: ``end - start`` when both odometer readings are known.
+
+    Falls back to the given ``km`` when one or both readings are missing. Raises
+    ``ValueError`` when the end reading is below the start reading.
+    """
+    if start_odo is not None and end_odo is not None:
+        if end_odo < start_odo:
+            raise ValueError(
+                f"Eindstand ({end_odo:g}) is lager dan beginstand ({start_odo:g})."
+            )
+        return round(end_odo - start_odo, 1)
+    return km
 
 
 @dataclass
@@ -120,7 +142,7 @@ class Storage:
 
     # -------------------------------------------------------------- migration
     def _migrate(self) -> None:
-        """Add columns introduced after 1.0 to a pre-existing trips table."""
+        """Add any missing column from ``_ADDED_COLUMNS`` to a pre-existing trips table."""
         existing = {
             row["name"]
             for row in self._conn.execute("PRAGMA table_info(trips)").fetchall()

@@ -15,6 +15,13 @@ review, correct, import, and manually add trips.
 - **Excel import**: upload existing ritregistratie workbooks (.xlsx) to bulk-import
   historical trips from previous cars. Dedup guards prevent double-imports.
 - **Manual add/remove**: add past trips by hand, delete any trip from the UI.
+- **Odometer readings (begin-/eindstand)**: every trip shows the odometer at
+  departure and arrival (`start_odo` / `end_odo`, `-` when unknown). Auto trips fill
+  them from the odometer snapshots, imports read Beginstand/Eindstand columns when
+  present, and manual/inline edits accept them; with both readings km is
+  `eind − begin` (an end below the start is refused). A reading that does not match
+  the previous trip's end reading for the same plate is flagged as a gap. The
+  tax-year export includes both columns.
 - **License plate per trip**: each trip records which car it belongs to. The plate
   comes from the import file or the current config setting for auto/manual trips.
 - **Per-plate breakdown**: the private-km gauge shows a combined total across all
@@ -22,7 +29,8 @@ review, correct, import, and manually add trips.
 - **Classification override**: one-click toggle between Zakelijk / Privé; manual
   override always wins over the auto-classifier.
 - **JSON API**: `GET /api/trips`, `GET /api/summary`, `PATCH /api/trips/{id}`,
-  `DELETE /api/trips/{id}`, `POST /api/trips`, `POST /api/import`.
+  `DELETE /api/trips/{id}`, `POST /api/trips`, `POST /api/import`. Trips carry
+  `start_odo` / `end_odo` (km, nullable); `POST` and `PATCH` accept them.
 
 ## How it works
 

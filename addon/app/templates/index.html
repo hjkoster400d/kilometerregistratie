@@ -101,6 +101,7 @@
                   border-radius: 6px; padding: 4px 8px; font-size: 13px; }
     .edit-field[type="date"] { width: 130px; }
     .edit-field[name="km"] { width: 70px; }
+    .edit-field[name="start_odo"], .edit-field[name="end_odo"] { width: 90px; }
     .edit-field[name="license_plate"] { width: 90px; }
     .edit-field[name="note"] { width: 130px; }
     .edit-city-input { width: 110px; }
@@ -111,6 +112,24 @@
                                  background: none; border: none; padding: 0; }
     tr:not(.editing) .edit-actions { display: none; }
     tr.editing .view-actions { display: none; }
+
+    /* Odometer columns + gap warning */
+    td.odo, th.odo { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .gap-tag { color: #fca5a5; font-size: 11px; font-weight: 600; white-space: nowrap; }
+    .error-banner { background: rgba(239,68,68,.12); border: 1px solid var(--danger);
+                    color: #fca5a5; border-radius: 12px; padding: 10px 16px; margin-bottom: 16px; }
+
+    /* Narrow screens: the table scrolls sideways instead of squeezing every column. */
+    .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: 12px; }
+    @media (max-width: 640px) {
+      body { padding: 12px; }
+      th, td { padding: 8px 6px; font-size: 13px; }
+      .card .value, .gauge .value { font-size: 22px !important; }
+      .trip-detail { display: none; }
+      .cards { flex-direction: column; }
+      .gauge { min-width: 0; }
+      tbody td:first-child { white-space: nowrap; }
+    }
   </style>
 </head>
 <body>
@@ -174,6 +193,10 @@
     </div>
   </div>
 
+  {% if error %}
+  <div class="error-banner" role="alert">{{ error }}</div>
+  {% endif %}
+
   <!-- Summary cards -->
   <div class="cards">
     <div class="card">
@@ -226,8 +249,20 @@
           <input type="date" name="date" required value="{{ today }}">
         </div>
         <div class="form-group">
-          <label>Km</label>
-          <input type="number" name="km" step="0.1" min="0" required style="width:80px">
+          <label for="manual-start-odo">Beginstand</label>
+          <input type="number" id="manual-start-odo" name="start_odo" step="1" min="0"
+                 inputmode="numeric" placeholder="optioneel" style="width:110px"
+                 oninput="syncKm(this.form)">
+        </div>
+        <div class="form-group">
+          <label for="manual-end-odo">Eindstand</label>
+          <input type="number" id="manual-end-odo" name="end_odo" step="1" min="0"
+                 inputmode="numeric" placeholder="optioneel" style="width:110px"
+                 oninput="syncKm(this.form)">
+        </div>
+        <div class="form-group">
+          <label for="manual-km">Km</label>
+          <input type="number" id="manual-km" name="km" step="0.1" min="0" required style="width:80px">
         </div>
         <div class="form-group">
           <label>Van</label>
@@ -282,10 +317,12 @@
   </div>
 
   <!-- Trips table -->
+  <div class="table-wrap">
   <table>
     <thead>
       <tr>
-        <th>Datum</th><th>Km</th><th>Van → Naar</th><th>Kenteken</th>
+        <th>Datum</th><th class="odo">Beginstand</th><th class="odo">Eindstand</th>
+        <th>Km</th><th>Van → Naar</th><th>Kenteken</th>
         <th>Type</th><th>Notitie</th><th class="actions-col">Acties</th>
       </tr>
     </thead>
@@ -302,6 +339,27 @@
           <input class="edit-field" type="date" name="date" value="{{ t.start_time[:10] }}"
                  form="edit-form-{{ t.id }}" style="width:130px;">
         </td>
+        <td class="odo">
+          <span class="view-field">
+            {{ t.start_odo|odo }}
+            {% if t.id in gaps %}
+              <div class="gap-tag" title="De beginstand sluit niet aan op de eindstand van de vorige rit met dit kenteken">
+                ⚠ vorige eind {{ gaps[t.id]|odo }}
+              </div>
+            {% endif %}
+          </span>
+          <input class="edit-field" type="number" step="1" min="0" name="start_odo"
+                 inputmode="numeric" aria-label="Beginstand"
+                 value="{{ '%g'|format(t.start_odo) if t.start_odo is not none else '' }}"
+                 form="edit-form-{{ t.id }}" oninput="syncKm(this.form)">
+        </td>
+        <td class="odo">
+          <span class="view-field">{{ t.end_odo|odo }}</span>
+          <input class="edit-field" type="number" step="1" min="0" name="end_odo"
+                 inputmode="numeric" aria-label="Eindstand"
+                 value="{{ '%g'|format(t.end_odo) if t.end_odo is not none else '' }}"
+                 form="edit-form-{{ t.id }}" oninput="syncKm(this.form)">
+        </td>
         <td>
           <span class="view-field">{{ "%.1f"|format(t.km) if t.km is not none else "—" }}</span>
           <input class="edit-field" type="number" step="0.1" min="0" name="km"
@@ -312,10 +370,10 @@
           <span class="view-field">
             {{ t.start_city or t.start_zone or "onbekend" }} → {{ t.end_city or t.end_zone or "onbekend" }}
             {% if t.start_zone and t.start_city %}
-              <div class="muted">{{ t.start_zone }} → {{ t.end_zone or "?" }}</div>
+              <div class="muted trip-detail">{{ t.start_zone }} → {{ t.end_zone or "?" }}</div>
             {% endif %}
             {% if t.raw_ignition_start or t.raw_ignition_end %}
-              <div class="muted">ign {{ t.raw_ignition_start }}→{{ t.raw_ignition_end }}</div>
+              <div class="muted trip-detail">ign {{ t.raw_ignition_start }}→{{ t.raw_ignition_end }}</div>
             {% endif %}
           </span>
           <span class="edit-field edit-city-pair">
@@ -429,10 +487,11 @@
         </td>
       </tr>
       {% else %}
-      <tr><td colspan="7" class="muted">Nog geen ritten geregistreerd voor {{ year }}.</td></tr>
+      <tr><td colspan="9" class="muted">Nog geen ritten geregistreerd voor {{ year }}.</td></tr>
       {% endfor %}
     </tbody>
   </table>
+  </div>
 
   <p class="muted" style="margin-top:16px;">
     Regel: een rit is <b>zakelijk</b> als start- óf eindlocatie in een werkzone ligt
@@ -466,6 +525,26 @@
       const row = document.getElementById('trip-row-' + id);
       if (row) row.classList.add('editing');
     }
+    // With both odometer readings filled in, km = end - start (km field locked);
+    // an end reading below the start reading blocks submitting the form.
+    // Works for the manual form and the inline edit forms (inputs use form="...").
+    function syncKm(form) {
+      const field = name => form.elements.namedItem(name);
+      const start = field('start_odo'), end = field('end_odo'), km = field('km');
+      const both = start.value !== '' && end.value !== '';
+      end.setCustomValidity('');
+      km.readOnly = both;
+      if (both) {
+        const diff = Number(end.value) - Number(start.value);
+        if (diff < 0) {
+          end.setCustomValidity('Eindstand is lager dan beginstand.');
+          end.reportValidity();
+        } else {
+          km.value = Math.round(diff * 10) / 10;
+        }
+      }
+    }
+
     // Leave edit mode without submitting; discards changes on next render.
     function cancelRow(id) {
       const row = document.getElementById('trip-row-' + id);

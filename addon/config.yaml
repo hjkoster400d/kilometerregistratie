@@ -1,5 +1,5 @@
 name: Kilometerregistratie
-version: "1.5.0"
+version: "1.6.0"
 slug: kilometerregistratie
 description: Werk/privé rittenregistratie voor de Mercedes GLB op basis van HA-events
 url: "https://github.com/hjkoster400d/kilometerregistratie"
@@ -32,6 +32,11 @@ options:
   private_km_budget: 500
   min_trip_km: 1.0
   license_plate: KZB-38-L
+  charging_entity: sensor.kzb_38_l_charging_power
+  charging_before_start_minutes: 15
+  charging_after_end_minutes: 10
+  charging_zones: []
+  position_wait_seconds: 120
 schema:
   ignition_entity: str
   odometer_entity: str
@@ -41,3 +46,9 @@ schema:
   private_km_budget: float
   min_trip_km: float
   license_plate: str
+  charging_entity: str?
+  charging_before_start_minutes: float
+  charging_after_end_minutes: float
+  charging_zones:
+    - str?
+  position_wait_seconds: float

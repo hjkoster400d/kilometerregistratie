@@ -115,6 +115,9 @@ def test_tracker_stores_both_readings():
             snap = self.snaps.pop(0)
             return {"lat": None, "lon": None, "zone": snap["zone"]}
 
+        async def get_zones(self, zone_ids):
+            return {}
+
     s = Storage(":memory:")
     tracker = TripTracker(_config(), FakeHA(), s)
     asyncio.run(tracker.handle_event({"old_state": {"state": "0"}, "new_state": {"state": "4"}}))

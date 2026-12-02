@@ -12,7 +12,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import AsyncIterator, Optional
+from datetime import datetime
+from typing import AsyncIterator, Iterable, Optional
+from urllib.parse import quote
 
 import httpx
 import websockets
@@ -47,37 +49,88 @@ class HAClient:
             return None
 
     async def get_location(self) -> dict:
-        """Return {lat, lon, zone} for the tracker. zone is the first matching HA zone."""
+        """Snapshot of the tracker: {lat, lon, zone, in_zones, updated}.
+
+        ``zone`` is the zone shown for the trip (first of ``in_zones``),
+        ``in_zones`` every zone HA reports the tracker in, and ``updated`` the
+        tracker's ``last_updated`` timestamp (ISO string) so callers can tell a
+        stale position from a fresh one.
+        """
         state = await self.get_state(self.config.tracker_entity)
         if state is None:
-            return {"lat": None, "lon": None, "zone": None}
+            return {"lat": None, "lon": None, "zone": None, "in_zones": [], "updated": None}
         attrs = state.get("attributes", {})
-        zone = self._zone_from_state(state)
+        in_zones = self._zones_from_state(state)
         return {
             "lat": attrs.get("latitude"),
             "lon": attrs.get("longitude"),
-            "zone": zone,
+            "zone": in_zones[0] if in_zones else None,
+            "in_zones": in_zones,
+            "updated": state.get("last_updated"),
         }
 
     @staticmethod
-    def _zone_from_state(state: dict) -> Optional[str]:
-        """Derive the zone for a device_tracker.
+    def _zones_from_state(state: dict) -> list[str]:
+        """Every zone entity_id HA reports a device_tracker in.
 
-        mbapi2020 exposes an `in_zones` attribute (list of zone entity_ids). We take
-        the first. If the tracker state itself is a friendly zone name (e.g. 'home'),
-        fall back to that mapped to a zone entity_id when possible.
+        HA exposes ``in_zones`` (list of zone entity_ids, smallest zone first). Only
+        taking the first one loses a work zone that overlaps a smaller zone, so the
+        whole list is returned. Without ``in_zones`` the state 'home' maps to
+        zone.home; other friendly names cannot be mapped reliably, so the caller
+        falls back to the coordinates.
         """
         attrs = state.get("attributes", {})
         in_zones = attrs.get("in_zones")
         if isinstance(in_zones, list) and in_zones:
-            return in_zones[0]
-        # Fallback: tracker state 'home'/'not_home' or a zone friendly name.
-        raw = state.get("state")
-        if raw in (None, "not_home", "unknown", "unavailable"):
+            return [z for z in in_zones if isinstance(z, str)]
+        if state.get("state") == "home":
+            return ["zone.home"]
+        return []
+
+    async def get_zones(self, zone_ids: Iterable[str]) -> dict[str, dict]:
+        """{zone_id: {latitude, longitude, radius}} for the zones HA knows."""
+        zones: dict[str, dict] = {}
+        for zone_id in dict.fromkeys(zone_ids):
+            state = await self.get_state(zone_id)
+            attrs = (state or {}).get("attributes", {})
+            if attrs.get("latitude") is None or attrs.get("longitude") is None:
+                log.warning("Zone %s not found or has no coordinates", zone_id)
+                continue
+            zones[zone_id] = {
+                "latitude": attrs["latitude"],
+                "longitude": attrs["longitude"],
+                "radius": attrs.get("radius", 0),
+            }
+        return zones
+
+    async def get_history_states(
+        self, entity_id: str, start: datetime, end: datetime
+    ) -> Optional[list[str]]:
+        """States of ``entity_id`` in [start, end] from HA's recorder.
+
+        Includes the state that was current at ``start``. Returns None when the
+        history could not be read (so callers can tell "no data" from "not charging").
+        """
+        url = f"{self.config.ha_url}/api/history/period/{quote(start.isoformat())}"
+        params = {
+            "filter_entity_id": entity_id,
+            "end_time": end.isoformat(),
+            "minimal_response": "",
+            "no_attributes": "",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                resp = await client.get(url, headers=self._headers, params=params)
+        except httpx.HTTPError as exc:
+            log.warning("History %s unavailable: %s", entity_id, exc)
             return None
-        if raw == "home":
-            return "zone.home"
-        return None
+        if resp.status_code != 200:
+            log.warning("History %s -> HTTP %s", entity_id, resp.status_code)
+            return None
+        series = resp.json()
+        if not series:
+            return []
+        return [item.get("state") for item in series[0]]
 
     # ------------------------------------------------------------- WebSocket
     async def listen_ignition(self) -> AsyncIterator[dict]:

@@ -17,7 +17,6 @@ from urllib.parse import quote
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.templating import Jinja2Templates
 
-from .classify import classify
 from .config import Config
 from .ha_client import HAClient
 from .importer import parse_workbook, ParsedTrip
@@ -31,7 +30,7 @@ from .storage import (
     Trip,
     km_from_odometer,
 )
-from .tracker import TripTracker
+from .tracker import TripTracker, work_zone_matches
 
 logging.basicConfig(
     level=logging.INFO,
@@ -140,6 +139,39 @@ def api_create_manual_trip(payload: dict):
     trip = _manual_trip_from_payload(payload, config)
     tid = storage.create_trip(trip)
     return asdict(storage.get_trip(tid))
+
+
+async def _reclassify_work_zones(storage: Storage, config: Config, ha: HAClient) -> dict:
+    """Re-check stored auto trips against the work zones, from their stored coordinates.
+
+    Only upgrades private -> business; a manual override, imported/manual trips and
+    trips already business (e.g. by the charging rule) are left alone.
+    """
+    zone_geo = await ha.get_zones(config.work_zones)
+    changed, checked = [], 0
+    for trip in storage.list_trips(classification=PRIVATE):
+        if trip.source != SOURCE_AUTO or trip.overridden or trip.end_time is None:
+            continue
+        checked += 1
+        start, end = work_zone_matches(
+            trip, storage.previous_auto_trip(trip), list(config.work_zones), zone_geo
+        )
+        if start or end:
+            storage.update_trip(
+                trip.id,
+                classification=BUSINESS,
+                auto_classification=BUSINESS,
+                updated_at=datetime.utcnow().isoformat(),
+            )
+            changed.append(trip.id)
+    log.info("Herclassificatie: %s van %s privé-ritten nu zakelijk", len(changed), checked)
+    return {"checked": checked, "changed": changed}
+
+
+@app.post("/api/trips/reclassify")
+async def api_reclassify():
+    """Re-classify auto trips without manual override on their stored coordinates."""
+    return await _reclassify_work_zones(app.state.storage, app.state.config, app.state.ha)
 
 
 @app.post("/api/import")
@@ -631,6 +663,13 @@ def ui_add_manual(
     storage.create_trip(trip)
     base = request.scope.get("root_path", "")
     return RedirectResponse(url=f"{base}/?year={year}", status_code=303)
+
+
+@app.post("/trips/reclassify")
+async def ui_reclassify(request: Request, year: int = Form(...)):
+    result = await _reclassify_work_zones(app.state.storage, app.state.config, app.state.ha)
+    log.info("UI-herclassificatie: %s rit(ten) aangepast", len(result["changed"]))
+    return _redirect_home(request, year)
 
 
 @app.post("/import")

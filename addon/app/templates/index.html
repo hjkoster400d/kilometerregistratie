@@ -495,10 +495,18 @@
 
   <p class="muted" style="margin-top:16px;">
     Regel: een rit is <b>zakelijk</b> als start- óf eindlocatie in een werkzone ligt
-    ({{ ", ".join(work_zones) }}).
+    ({{ ", ".join(work_zones) }}), of als er vlak vóór de start of vlak na het einde
+    geladen werd (notitie „bij laden”).
     Overige ritten zijn privé, tenzij handmatig aangepast.
     Privé-budget van {{ summary.budget }} km geldt over alle auto's heen.
   </p>
+  <form method="post" action="{{ root_path }}/trips/reclassify"
+        onsubmit="return confirm('Privé-ritten zonder handmatige aanpassing opnieuw tegen de werkzones controleren?');">
+    <input type="hidden" name="year" value="{{ year }}">
+    <button type="submit" class="icon-btn" title="Privé-ritten opnieuw tegen de werkzones controleren">
+      Werkzones opnieuw controleren
+    </button>
+  </form>
 
   <script>
     const PANEL_IDS = ['import-panel', 'manual-panel', 'export-panel'];

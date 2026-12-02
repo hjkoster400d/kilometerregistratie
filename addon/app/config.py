@@ -43,6 +43,13 @@ class Config:
     min_trip_km: float
     license_plate: str
     db_path: str
+    # Charging rule: empty charging_entity disables the charging check.
+    charging_entity: str = ""
+    charging_before_start_minutes: float = 15.0
+    charging_after_end_minutes: float = 10.0
+    charging_zones: list[str] = field(default_factory=list)
+    # How long to wait after ignition-off for the tracker to report the parked position.
+    position_wait_seconds: float = 120.0
 
     @classmethod
     def load(cls) -> "Config":
@@ -80,6 +87,13 @@ class Config:
             min_trip_km=float(os.getenv("MIN_TRIP_KM", "1.0")),
             license_plate=os.getenv("LICENSE_PLATE", "KZB-38-L"),
             db_path=os.getenv("DB_PATH", "./data/kilometers.db"),
+            charging_entity=os.getenv("CHARGING_ENTITY", "sensor.kzb_38_l_charging_power"),
+            charging_before_start_minutes=float(
+                os.getenv("CHARGING_BEFORE_START_MINUTES", "15")
+            ),
+            charging_after_end_minutes=float(os.getenv("CHARGING_AFTER_END_MINUTES", "10")),
+            charging_zones=_split_csv(os.getenv("CHARGING_ZONES", "")),
+            position_wait_seconds=float(os.getenv("POSITION_WAIT_SECONDS", "120")),
         )
 
     @property

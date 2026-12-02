@@ -236,6 +236,15 @@ class Storage:
         ).fetchone()
         return Trip(**row) if row else None
 
+    def previous_auto_trip(self, trip: Trip) -> Optional[Trip]:
+        """The ended auto-trip right before ``trip`` (where the car was parked)."""
+        row = self._conn.execute(
+            "SELECT * FROM trips WHERE source = ? AND end_time IS NOT NULL "
+            "AND id != ? AND start_time < ? ORDER BY start_time DESC LIMIT 1",
+            (SOURCE_AUTO, trip.id or -1, trip.start_time),
+        ).fetchone()
+        return Trip(**row) if row else None
+
     def plates(self, year: Optional[int] = None) -> list[str]:
         if year is not None:
             rows = self._conn.execute(

@@ -26,10 +26,39 @@ review, correct, import, and manually add trips.
   comes from the import file or the current config setting for auto/manual trips.
 - **Per-plate breakdown**: the private-km gauge shows a combined total across all
   cars, with a per-plate breakdown underneath.
+- **Work zones on coordinates**: whether a trip starts or ends at work is decided
+  from the GPS coordinates against each zone's latitude/longitude/radius in HA
+  (haversine), plus every zone HA lists in the tracker's `in_zones`. After
+  ignition-off the tracker is polled (up to `position_wait_seconds`) until it
+  reports the parked position, because the Mercedes cloud updates GPS later than
+  the ignition. When the start snapshot is already on the road, the end position
+  of the previous trip (where the car was parked) counts for the start.
+- **Charging rule**: a trip is also business ("bij laden") when, shortly before the
+  start (`charging_before_start_minutes`) or shortly after the end
+  (`charging_after_end_minutes`), HA's history shows **charging active** OR the
+  **charging cable plugged in** (so a charger where the battery was already full
+  also counts). Sources, each optional (empty = off):
+  - `charging_active_entity` (mbapi2020 `chargingactive` binary_sensor): raw state
+    `on` counts; `off` / `unavailable` / `unknown` do not. The HA UI shows these
+    translated ("Opladen" / "Niet aan het opladen" / "Niet beschikbaar").
+  - `charge_coupler_entity` (mbapi2020 `chargeinletcoupler` sensor): raw states
+    `plugged` and `vehicle plugged` count (case-insensitive); `vehicle not plugged`,
+    `defect`, `unknown`, `unavailable` do not. Source: mbapi2020
+    `custom_components/mbapi2020/client.py`, `_get_car_values_handle_chargeinletcoupler`.
+  - `charging_entity` (optional, legacy): a charging power sensor (> 0 counts) or a
+    binary_sensor (`on`).
+
+  Such a trip gets the note `bij laden`, appended to an existing note.
+  Alternatively list fixed charger zones in `charging_zones`.
+- **Re-check work zones**: the button "Werkzones opnieuw controleren" (or
+  `POST /api/trips/reclassify`) re-checks private auto trips without manual
+  override against the work zones using their stored coordinates. It only turns
+  private into business and never touches existing trips on its own.
 - **Classification override**: one-click toggle between Zakelijk / Privé; manual
   override always wins over the auto-classifier.
 - **JSON API**: `GET /api/trips`, `GET /api/summary`, `PATCH /api/trips/{id}`,
-  `DELETE /api/trips/{id}`, `POST /api/trips`, `POST /api/import`. Trips carry
+  `DELETE /api/trips/{id}`, `POST /api/trips`, `POST /api/import`,
+  `POST /api/trips/reclassify`. Trips carry
   `start_odo` / `end_odo` (km, nullable); `POST` and `PATCH` accept them.
 
 ## How it works
@@ -39,9 +68,13 @@ review, correct, import, and manually add trips.
 2. This service subscribes to HA's WebSocket event stream and watches the
    configured ignition entity.
    - `0 → non-zero` = **trip start** → snapshot odometer + location + zone + city.
-   - `non-zero → 0` = **trip end** → snapshot again, compute km, classify, store.
-3. **Classification rule**: a trip is `business` if the **start zone is work OR
-   the end zone is work**. Everything else is `private`. Manual override always wins.
+   - `non-zero → 0` = **trip end** → snapshot again, compute km, store a
+     provisional classification. A background step then waits for the parked
+     position and the charging window and classifies definitively.
+3. **Classification rule**: a trip is `business` if the **start OR end point lies
+   in a work zone**, or if the car was **charging** around the start or end (note
+   `bij laden`). Everything else is `private`. Manual override always wins. The
+   log (INFO) says per trip why it became business or private, without coordinates.
 4. The web UI lists trips, shows a private-km-vs-budget gauge (with per-plate
    breakdown), and lets you flip the classification, edit notes, add/delete trips,
    and import Excel files.
@@ -57,6 +90,13 @@ review, correct, import, and manually add trips.
 | `PRIVATE_KM_BUDGET` | `500` | yearly private-km limit |
 | `LICENSE_PLATE` | `KZB-38-L` | current car's plate (for auto/manual trips) |
 | `MIN_TRIP_KM` | `0.5` | ignore odometer deltas below this (noise) |
+| `CHARGING_ACTIVE_ENTITY` | `binary_sensor.kzb_38_l_charging_active` | charging active (`on` counts); empty = off |
+| `CHARGE_COUPLER_ENTITY` | `sensor.kzb_38_l_charge_inlet_coupler` | charge inlet coupler (`plugged` / `vehicle plugged` count); empty = off |
+| `CHARGING_ENTITY` | (empty) | optional extra source: charging power sensor (> 0) or binary_sensor `on`; empty = off |
+| `CHARGING_BEFORE_START_MINUTES` | `15` | charging up to this long before the start counts |
+| `CHARGING_AFTER_END_MINUTES` | `10` | charging starting within this long after the end counts |
+| `CHARGING_ZONES` | (empty) | comma-separated zones of fixed chargers, counted as charging |
+| `POSITION_WAIT_SECONDS` | `120` | max wait after ignition-off for a fresh tracker position |
 | `DB_PATH` | `./data/kilometers.db` | SQLite database path |
 
 When running as a HA add-on, these are set via the add-on options in HA.

@@ -78,24 +78,40 @@ def test_storage_override_wins():
 # ---------------------------------------------------------- end-to-end flow
 class FakeConfig:
     work_zones = WORK
+    charging_zones: list = []
+    charging_active_entity = ""
+    charge_coupler_entity = ""
+    charging_entity = ""
+    charging_before_start_minutes = 15
+    charging_after_end_minutes = 10
+    position_wait_seconds = 0
     min_trip_km = 0.5
     ignition_entity = "sensor.ign"
     license_plate = "TEST-01"
 
 
 class FakeHA:
-    """Scripted HA client: returns queued odometer/location snapshots."""
+    """Scripted HA client: returns queued odometer/location snapshots.
+
+    The last snapshot is repeated for any further reads (the post-end position poll).
+    """
     def __init__(self, snapshots):
         self._snapshots = list(snapshots)
         self._i = 0
 
+    def _snap(self):
+        return self._snapshots[min(self._i, len(self._snapshots) - 1)]
+
     async def get_odometer(self):
-        return self._snapshots[self._i]["odo"]
+        return self._snap()["odo"]
 
     async def get_location(self):
-        snap = self._snapshots[self._i]
+        snap = self._snap()
         self._i += 1
         return {"lat": snap.get("lat"), "lon": snap.get("lon"), "zone": snap["zone"]}
+
+    async def get_zones(self, zone_ids):
+        return {}
 
 
 def _event(old, new):

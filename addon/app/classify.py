@@ -128,3 +128,24 @@ def is_charging_state(state: Optional[str]) -> bool:
         return float(value) > 0
     except ValueError:
         return False
+
+
+def is_charging_active_state(state: Optional[str]) -> bool:
+    """Raw state of the mbapi2020 ``chargingactive`` binary_sensor: only ``on`` counts.
+
+    The HA UI shows it translated ("Opladen" / "Niet aan het opladen"); the stored
+    state is ``on`` / ``off`` / ``unavailable`` / ``unknown``.
+    """
+    return str(state or "").strip().lower() == "on"
+
+
+# Raw states of the mbapi2020 ``chargeinletcoupler`` sensor that mean "a cable is in
+# the car's charge inlet". mbapi2020 (custom_components/mbapi2020/client.py,
+# _get_car_values_handle_chargeinletcoupler) maps CHARGE_INLETS_COUPLER_STATE_* to
+# "plugged", "vehicle plugged", "vehicle not plugged", "defect" and "unknown".
+COUPLER_PLUGGED_STATES = ("plugged", "vehicle plugged")
+
+
+def is_coupler_plugged_state(state: Optional[str]) -> bool:
+    """Whether a charge-inlet-coupler state means the charging cable is plugged in."""
+    return str(state or "").strip().lower() in COUPLER_PLUGGED_STATES

@@ -33,11 +33,23 @@ review, correct, import, and manually add trips.
   reports the parked position, because the Mercedes cloud updates GPS later than
   the ignition. When the start snapshot is already on the road, the end position
   of the previous trip (where the car was parked) counts for the start.
-- **Charging rule**: a trip is also business when the car was charging shortly
-  before the start (`charging_before_start_minutes`) or starts charging shortly
-  after the end (`charging_after_end_minutes`), read from HA's history of
-  `charging_entity`. Such a trip gets the note `bij laden`, appended to an existing
-  note. Alternatively list fixed charger zones in `charging_zones`.
+- **Charging rule**: a trip is also business ("bij laden") when, shortly before the
+  start (`charging_before_start_minutes`) or shortly after the end
+  (`charging_after_end_minutes`), HA's history shows **charging active** OR the
+  **charging cable plugged in** (so a charger where the battery was already full
+  also counts). Sources, each optional (empty = off):
+  - `charging_active_entity` (mbapi2020 `chargingactive` binary_sensor): raw state
+    `on` counts; `off` / `unavailable` / `unknown` do not. The HA UI shows these
+    translated ("Opladen" / "Niet aan het opladen" / "Niet beschikbaar").
+  - `charge_coupler_entity` (mbapi2020 `chargeinletcoupler` sensor): raw states
+    `plugged` and `vehicle plugged` count (case-insensitive); `vehicle not plugged`,
+    `defect`, `unknown`, `unavailable` do not. Source: mbapi2020
+    `custom_components/mbapi2020/client.py`, `_get_car_values_handle_chargeinletcoupler`.
+  - `charging_entity` (optional, legacy): a charging power sensor (> 0 counts) or a
+    binary_sensor (`on`).
+
+  Such a trip gets the note `bij laden`, appended to an existing note.
+  Alternatively list fixed charger zones in `charging_zones`.
 - **Re-check work zones**: the button "Werkzones opnieuw controleren" (or
   `POST /api/trips/reclassify`) re-checks private auto trips without manual
   override against the work zones using their stored coordinates. It only turns
@@ -78,7 +90,9 @@ review, correct, import, and manually add trips.
 | `PRIVATE_KM_BUDGET` | `500` | yearly private-km limit |
 | `LICENSE_PLATE` | `KZB-38-L` | current car's plate (for auto/manual trips) |
 | `MIN_TRIP_KM` | `0.5` | ignore odometer deltas below this (noise) |
-| `CHARGING_ENTITY` | `sensor.kzb_38_l_charging_power` | charging indicator (power sensor > 0, or binary_sensor `on`); empty = charging rule off |
+| `CHARGING_ACTIVE_ENTITY` | `binary_sensor.kzb_38_l_charging_active` | charging active (`on` counts); empty = off |
+| `CHARGE_COUPLER_ENTITY` | `sensor.kzb_38_l_charge_inlet_coupler` | charge inlet coupler (`plugged` / `vehicle plugged` count); empty = off |
+| `CHARGING_ENTITY` | (empty) | optional extra source: charging power sensor (> 0) or binary_sensor `on`; empty = off |
 | `CHARGING_BEFORE_START_MINUTES` | `15` | charging up to this long before the start counts |
 | `CHARGING_AFTER_END_MINUTES` | `10` | charging starting within this long after the end counts |
 | `CHARGING_ZONES` | (empty) | comma-separated zones of fixed chargers, counted as charging |

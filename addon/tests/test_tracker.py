@@ -79,6 +79,8 @@ def test_storage_override_wins():
 class FakeConfig:
     work_zones = WORK
     charging_zones: list = []
+    charging_active_entity = ""
+    charge_coupler_entity = ""
     charging_entity = ""
     charging_before_start_minutes = 15
     charging_after_end_minutes = 10

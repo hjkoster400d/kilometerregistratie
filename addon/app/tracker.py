@@ -17,12 +17,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Mapping, Optional
+from typing import Callable, Mapping, Optional
 
 from .classify import (
     CHARGING_NOTE,
     classify_trip,
+    is_charging_active_state,
     is_charging_state,
+    is_coupler_plugged_state,
     match_zone,
     merge_note,
 )
@@ -242,25 +244,49 @@ class TripTracker:
         log.info("Trip %s: eindpositie bijgewerkt (%s)", trip_id,
                  "nieuw na uitzetten" if fresh else "laatst bekende")
 
+    def _charging_sources(self) -> list[tuple[str, Callable[[Optional[str]], bool]]]:
+        """Configured charging entities with the predicate for their raw state."""
+        sources = [
+            (self.config.charging_active_entity, is_charging_active_state),
+            (self.config.charge_coupler_entity, is_coupler_plugged_state),
+            (self.config.charging_entity, is_charging_state),
+        ]
+        return [(entity, check) for entity, check in sources if entity]
+
     async def _charged(self, trip_id: int, ended_at: datetime) -> bool:
-        """Was the car charging shortly before the start or shortly after the end?"""
-        entity = self.config.charging_entity
+        """Was the car charging or plugged in shortly before the start or after the end?
+
+        Any configured source counts: charging active ``on``, coupler plugged, or
+        the (legacy) charging power sensor > 0.
+        """
+        sources = self._charging_sources()
         trip = self.storage.get_trip(trip_id)
-        if not entity or trip is None:
+        if not sources or trip is None:
             return False
         before = timedelta(minutes=self.config.charging_before_start_minutes)
         after = timedelta(minutes=self.config.charging_after_end_minutes)
         started_at = _parse_time(trip.start_time) or ended_at
-        at_start = await self.ha.get_history_states(entity, started_at - before, started_at)
+        at_start = {}
+        for entity, _check in sources:
+            at_start[entity] = await self.ha.get_history_states(
+                entity, started_at - before, started_at
+            )
         # Charging "at the end" starts after ignition-off: wait for the window to pass.
         remaining = (ended_at + after - self._clock()).total_seconds()
         if remaining > 0:
             await self._sleep(remaining)
-        at_end = await self.ha.get_history_states(entity, ended_at, ended_at + after)
-        start_hit = any(is_charging_state(s) for s in at_start or [])
-        end_hit = any(is_charging_state(s) for s in at_end or [])
-        if at_start is None or at_end is None:
-            log.warning("Trip %s: laadhistorie van %s niet (volledig) leesbaar", trip_id, entity)
+        start_hit = end_hit = False
+        for entity, check in sources:
+            at_end = await self.ha.get_history_states(entity, ended_at, ended_at + after)
+            if at_start[entity] is None or at_end is None:
+                log.warning("Trip %s: laadhistorie van %s niet (volledig) leesbaar",
+                            trip_id, entity)
+            hit_s = any(check(s) for s in at_start[entity] or [])
+            hit_e = any(check(s) for s in at_end or [])
+            if hit_s or hit_e:
+                log.info("Trip %s: %s wijst op laden (start=%s, einde=%s)",
+                         trip_id, entity, hit_s, hit_e)
+            start_hit, end_hit = start_hit or hit_s, end_hit or hit_e
         log.info("Trip %s: laden bij start=%s, bij einde=%s", trip_id, start_hit, end_hit)
         return start_hit or end_hit
 

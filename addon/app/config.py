@@ -43,7 +43,10 @@ class Config:
     min_trip_km: float
     license_plate: str
     db_path: str
-    # Charging rule: empty charging_entity disables the charging check.
+    # Charging rule: a trip counts as "bij laden" when any configured source says so;
+    # each empty entity is off. charging_entity is the optional legacy power sensor.
+    charging_active_entity: str = ""
+    charge_coupler_entity: str = ""
     charging_entity: str = ""
     charging_before_start_minutes: float = 15.0
     charging_after_end_minutes: float = 10.0
@@ -87,7 +90,13 @@ class Config:
             min_trip_km=float(os.getenv("MIN_TRIP_KM", "1.0")),
             license_plate=os.getenv("LICENSE_PLATE", "KZB-38-L"),
             db_path=os.getenv("DB_PATH", "./data/kilometers.db"),
-            charging_entity=os.getenv("CHARGING_ENTITY", "sensor.kzb_38_l_charging_power"),
+            charging_active_entity=os.getenv(
+                "CHARGING_ACTIVE_ENTITY", "binary_sensor.kzb_38_l_charging_active"
+            ),
+            charge_coupler_entity=os.getenv(
+                "CHARGE_COUPLER_ENTITY", "sensor.kzb_38_l_charge_inlet_coupler"
+            ),
+            charging_entity=os.getenv("CHARGING_ENTITY", ""),
             charging_before_start_minutes=float(
                 os.getenv("CHARGING_BEFORE_START_MINUTES", "15")
             ),

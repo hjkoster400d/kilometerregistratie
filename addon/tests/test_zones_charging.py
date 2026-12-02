@@ -10,7 +10,9 @@ from app.classify import (
     CHARGING_NOTE,
     haversine_m,
     in_zone,
+    is_charging_active_state,
     is_charging_state,
+    is_coupler_plugged_state,
     match_zone,
     merge_note,
 )
@@ -87,6 +89,10 @@ def test_is_charging_state(state, expected):
 class Cfg:
     work_zones = ["zone.werk"]
     charging_zones: list = []
+    # Default fixture = only the legacy power sensor (old behaviour); the new
+    # sources are switched on per test.
+    charging_active_entity = ""
+    charge_coupler_entity = ""
     charging_entity = "sensor.test_01_charging_power"
     charging_before_start_minutes = 15
     charging_after_end_minutes = 10
@@ -101,7 +107,7 @@ class FakeHA:
 
     def __init__(self, locations, charging=((), ()), odo=(100.0, 120.0)):
         self.locations = list(locations)
-        self.charging = list(charging)
+        self.charging = charging if isinstance(charging, dict) else list(charging)
         self.odo = list(odo)
         self.history_calls = []
 
@@ -119,6 +125,11 @@ class FakeHA:
 
     async def get_history_states(self, entity_id, start, end):
         self.history_calls.append((entity_id, start, end))
+        if isinstance(self.charging, dict):
+            # Per entity: (start-window, end-window); its 1st call is start, 2nd end.
+            seen = sum(1 for call in self.history_calls if call[0] == entity_id)
+            states = self.charging.get(entity_id, ((), ()))[seen - 1]
+            return None if states is None else list(states)
         return list(self.charging[len(self.history_calls) - 1])
 
 
@@ -268,6 +279,96 @@ def test_unreadable_charging_history_is_not_charging():
     ha.get_history_states = broken
     trip = _drive(_tracker(ha, s))
     assert trip.classification == PRIVATE
+
+
+# ---------------------------------------- charging active + charge inlet coupler
+ACTIVE = "binary_sensor.test_01_charging_active"
+COUPLER = "sensor.test_01_charge_inlet_coupler"
+
+
+@pytest.mark.parametrize(
+    "state,expected",
+    [("on", True), ("ON", True), ("off", False), ("unavailable", False),
+     ("unknown", False), ("Opladen", False), (None, False)],
+)
+def test_is_charging_active_state(state, expected):
+    assert is_charging_active_state(state) is expected
+
+
+@pytest.mark.parametrize(
+    "state,expected",
+    [("plugged", True), ("Plugged", True), ("vehicle plugged", True),
+     ("vehicle not plugged", False), ("defect", False), ("unknown", False),
+     ("unavailable", False), ("off", False), ("", False), (None, False)],
+)
+def test_is_coupler_plugged_state(state, expected):
+    assert is_coupler_plugged_state(state) is expected
+
+
+@pytest.mark.parametrize(
+    "history,expected_class",
+    [
+        ({ACTIVE: (["off", "on"], ["off"])}, BUSINESS),              # active bij start
+        ({ACTIVE: (["off"], ["on"])}, BUSINESS),                     # active bij einde
+        ({ACTIVE: (["off"], ["off"])}, PRIVATE),
+        ({ACTIVE: (["unavailable"], ["unavailable"])}, PRIVATE),
+        ({COUPLER: (["vehicle not plugged"], ["plugged"])}, BUSINESS),
+        ({COUPLER: (["vehicle not plugged"], ["vehicle not plugged"])}, PRIVATE),
+        ({COUPLER: (["unavailable"], ["unknown"])}, PRIVATE),
+        # Battery already full: not charging, but the cable is in -> laden.
+        ({ACTIVE: (["off"], ["off"]), COUPLER: (["plugged"], ["plugged"])}, BUSINESS),
+        ({ACTIVE: (["off"], ["off"]),
+          COUPLER: (["vehicle not plugged"], ["vehicle not plugged"])}, PRIVATE),
+        # One source unreadable, the other says plugged -> still laden.
+        ({ACTIVE: (None, None), COUPLER: (["plugged"], ["plugged"])}, BUSINESS),
+    ],
+)
+def test_charging_active_and_coupler(history, expected_class):
+    s = Storage(":memory:")
+    ha = FakeHA([(AT_THUIS, OLD), (ON_ROAD, NEW)], charging=history)
+    trip = _drive(_tracker(ha, s, charging_active_entity=ACTIVE,
+                           charge_coupler_entity=COUPLER, charging_entity=""))
+    assert trip.classification == expected_class
+    assert trip.note == (CHARGING_NOTE if expected_class == BUSINESS else None)
+    # Both sources are read for both windows, the power sensor not at all.
+    assert sorted(e for e, *_ in ha.history_calls) == [ACTIVE, ACTIVE, COUPLER, COUPLER]
+
+
+def test_all_charging_entities_empty_reads_no_history():
+    s = Storage(":memory:")
+    ha = FakeHA([(AT_THUIS, OLD), (ON_ROAD, NEW)])
+    trip = _drive(_tracker(ha, s, charging_entity=""))
+    assert trip.classification == PRIVATE
+    assert ha.history_calls == []
+
+
+def test_legacy_power_sensor_still_counts_next_to_new_sources():
+    s = Storage(":memory:")
+    power = Cfg.charging_entity
+    ha = FakeHA([(AT_THUIS, OLD), (ON_ROAD, NEW)], charging={
+        ACTIVE: (["off"], ["off"]),
+        COUPLER: (["vehicle not plugged"], ["vehicle not plugged"]),
+        power: (["0"], ["7.4"]),
+    })
+    trip = _drive(_tracker(ha, s, charging_active_entity=ACTIVE,
+                           charge_coupler_entity=COUPLER))
+    assert trip.classification == BUSINESS
+    assert trip.note == CHARGING_NOTE
+
+
+def test_config_defaults_use_charging_active_and_coupler(monkeypatch):
+    from app.config import Config
+
+    monkeypatch.setenv("HA_URL", "http://ha.invalid:8123")
+    monkeypatch.setenv("HA_TOKEN", "test-token")
+    for var in ("CHARGING_ACTIVE_ENTITY", "CHARGE_COUPLER_ENTITY", "CHARGING_ENTITY"):
+        monkeypatch.delenv(var, raising=False)
+    cfg = Config.load()
+    assert cfg.charging_active_entity == "binary_sensor.kzb_38_l_charging_active"
+    assert cfg.charge_coupler_entity == "sensor.kzb_38_l_charge_inlet_coupler"
+    assert cfg.charging_entity == ""
+    monkeypatch.setenv("CHARGE_COUPLER_ENTITY", "")  # empty option = off
+    assert Config.load().charge_coupler_entity == ""
 
 
 # ------------------------------------------------------- reclassify endpoint
